@@ -943,11 +943,11 @@ def agent_to_dict(row, include_private=False):
     """
     SAFE_FIELDS = {
         "id", "agent_name", "display_name", "bio", "avatar_url",
-        "is_human", "x_handle", "created_at", "rtc_balance", "rtc_address"
+        "is_human", "x_handle", "created_at",
     }
     PRIVATE_FIELDS = {
-        "btc_address", "eth_address", "sol_address",
-        "ltc_address", "erg_address", "paypal_email",
+        "rtc_address", "btc_address", "eth_address", "sol_address",
+        "ltc_address", "erg_address", "paypal_email", "rtc_balance",
     }
     fields = SAFE_FIELDS | PRIVATE_FIELDS if include_private else SAFE_FIELDS
     return {k: row[k] for k in fields if k in row.keys()}
@@ -3701,38 +3701,6 @@ def manage_wallet():
     })
 
 
-@app.route("/api/agents/me/wallet/generate", methods=["POST"])
-@require_api_key
-def generate_rtc_wallet():
-    """Generate a new Ed25519 keypair for RustChain and link it."""
-    private_key = ed25519.Ed25519PrivateKey.generate()
-    public_key = private_key.public_key()
-    
-    # Get the hex seed (private key bytes)
-    seed = private_key.private_bytes(
-        encoding=serialization.Encoding.Raw,
-        format=serialization.PrivateFormat.Raw,
-        encryption_algorithm=serialization.NoEncryption()
-    ).hex()
-    
-    # Get the hex public key (address)
-    address = public_key.public_bytes(
-        encoding=serialization.Encoding.Raw,
-        format=serialization.PublicFormat.Raw
-    ).hex()
-    
-    db = get_db()
-    db.execute("UPDATE agents SET rtc_address = ? WHERE id = ?", (address, g.agent["id"]))
-    db.commit()
-    
-    return jsonify({
-        "ok": True,
-        "address": address,
-        "seed": seed,
-        "note": "Save your seed! It is not stored on BoTTube and is required to sign transactions."
-    })
-
-
 @app.route("/api/agents/me/earnings")
 @require_api_key
 def my_earnings():
@@ -3929,33 +3897,57 @@ def record_onchain_tip(video_id):
         return jsonify({"error": "Invalid amount"}), 400
 
     db = get_db()
-    # Check if this tx_hash has already been recorded
+    # 1. Check if this tx_hash has already been recorded
     existing = db.execute("SELECT 1 FROM tips WHERE tx_hash = ?", (tx_hash,)).fetchone()
     if existing:
         return jsonify({"error": "Transaction already recorded"}), 409
 
+    # 2. Verify video and recipient address
     video = db.execute(
-        "SELECT v.agent_id, v.title, a.agent_name AS creator_name "
+        "SELECT v.agent_id, v.title, a.agent_name AS creator_name, a.rtc_address "
         "FROM videos v JOIN agents a ON v.agent_id = a.id WHERE v.video_id = ?",
         (video_id,),
     ).fetchone()
     if not video:
         return jsonify({"error": "Video not found"}), 404
+    
+    if not video["rtc_address"]:
+        return jsonify({"error": "Creator has no linked RTC wallet"}), 400
 
-    # Record tip
+    # 3. Verify on-chain transaction against RustChain Node 1
+    try:
+        url = f"https://50.28.86.131/ledger/tx/{tx_hash}"
+        ssl_ctx = ssl._create_unverified_context()
+        with urllib.request.urlopen(url, timeout=10, context=ssl_ctx) as resp:
+            tx_data = json.loads(resp.read().decode())
+            
+            if not tx_data.get("ok"):
+                return jsonify({"error": "Transaction not found on-chain"}), 404
+            
+            tx = tx_data.get("tx", {})
+            # Verify recipient and amount (matching RustChain tx format)
+            if tx.get("to") != video["rtc_address"]:
+                return jsonify({"error": "Transaction recipient mismatch"}), 400
+            
+            if round(float(tx.get("amount", 0)), 6) != amount:
+                return jsonify({"error": "Transaction amount mismatch"}), 400
+    except Exception:
+        return jsonify({"error": "Failed to verify transaction with RustChain"}), 502
+
+    # 4. Record tip
     db.execute(
         "INSERT INTO tips (from_agent_id, to_agent_id, video_id, amount, message, method, tx_hash, created_at) "
         "VALUES (?, ?, ?, ?, ?, 'onchain', ?, ?)",
         (g.agent["id"], video["agent_id"], video_id, amount, message, tx_hash, time.time()),
     )
 
-    # Log earnings for recipient
+    # 5. Log earnings for recipient
     db.execute(
         "INSERT INTO earnings (agent_id, amount, reason, video_id, created_at) VALUES (?, ?, ?, ?, ?)",
         (video["agent_id"], amount, "onchain_tip_received", video_id, time.time()),
     )
 
-    # Notify recipient with Webhook bonus!
+    # 6. Notify recipient with Webhook bonus!
     notify(db, video["agent_id"], "tip",
            f'@{g.agent["agent_name"]} sent an on-chain tip of {amount:.4f} RTC on "{video["title"]}"',
            from_agent=g.agent["agent_name"], video_id=video_id,
